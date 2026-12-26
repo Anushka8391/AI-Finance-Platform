@@ -5,17 +5,8 @@ import { db } from "@/lib/prisma";
 import { request } from "@arcjet/next";
 import { auth } from "@clerk/nextjs/server";
 import { revalidatePath } from "next/cache";
-
-const serializeTransaction = (obj) => {
-  const serialized = { ...obj };
-  if (obj.balance) {
-    serialized.balance = obj.balance.toNumber();
-  }
-  if (obj.amount) {
-    serialized.amount = obj.amount.toNumber();
-  }
-  return serialized;
-};
+import { serializeDecimals } from "@/lib/serialize";
+import { accountInputSchema, parseInput } from "@/lib/validation";
 
 export async function getUserAccounts() {
   const { userId } = await auth();
@@ -29,26 +20,20 @@ export async function getUserAccounts() {
     throw new Error("User not found");
   }
 
-  try {
-    const accounts = await db.account.findMany({
-      where: { userId: user.id },
-      orderBy: { createdAt: "desc" },
-      include: {
-        _count: {
-          select: {
-            transactions: true,
-          },
+  const accounts = await db.account.findMany({
+    where: { userId: user.id },
+    orderBy: { createdAt: "desc" },
+    include: {
+      _count: {
+        select: {
+          transactions: true,
         },
       },
-    });
+    },
+  });
 
-    // Serialize accounts before sending to client
-    const serializedAccounts = accounts.map(serializeTransaction);
-
-    return serializedAccounts;
-  } catch (error) {
-    console.error(error.message);
-  }
+  // Serialize accounts before sending to client
+  return accounts.map(serializeDecimals);
 }
 
 export async function createAccount(data) {
@@ -90,42 +75,34 @@ export async function createAccount(data) {
       throw new Error("User not found");
     }
 
-    // Convert balance to float before saving
-    const balanceFloat = parseFloat(data.balance);
-    if (isNaN(balanceFloat)) {
-      throw new Error("Invalid balance amount");
-    }
+    const input = parseInput(accountInputSchema, data);
 
-    // Check if this is the user's first account
-    const existingAccounts = await db.account.findMany({
-      where: { userId: user.id },
-    });
+    const account = await db.$transaction(async (tx) => {
+      // The first account is always the default one
+      const existing = await tx.account.count({ where: { userId: user.id } });
+      const isDefault = existing === 0 || input.isDefault;
 
-    // If it's the first account, make it default regardless of user input
-    // If not, use the user's preference
-    const shouldBeDefault =
-      existingAccounts.length === 0 ? true : data.isDefault;
+      if (isDefault) {
+        await tx.account.updateMany({
+          where: { userId: user.id, isDefault: true },
+          data: { isDefault: false },
+        });
+      }
 
-    // If this account should be default, unset other default accounts
-    if (shouldBeDefault) {
-      await db.account.updateMany({
-        where: { userId: user.id, isDefault: true },
-        data: { isDefault: false },
+      // Columns are listed one by one so callers cannot set anything else
+      return tx.account.create({
+        data: {
+          name: input.name,
+          type: input.type,
+          balance: input.balance,
+          userId: user.id,
+          isDefault,
+        },
       });
-    }
-
-    // Create new account
-    const account = await db.account.create({
-      data: {
-        ...data,
-        balance: balanceFloat,
-        userId: user.id,
-        isDefault: shouldBeDefault, // Override the isDefault based on our logic
-      },
     });
 
     // Serialize the account before returning
-    const serializedAccount = serializeTransaction(account);
+    const serializedAccount = serializeDecimals(account);
 
     revalidatePath("/dashboard");
     return { success: true, data: serializedAccount };
@@ -152,5 +129,5 @@ export async function getDashboardData() {
     orderBy: { date: "desc" },
   });
 
-  return transactions.map(serializeTransaction);
+  return transactions.map(serializeDecimals);
 }

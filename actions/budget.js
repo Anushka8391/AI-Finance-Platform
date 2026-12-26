@@ -3,6 +3,12 @@
 import { db } from "@/lib/prisma";
 import { auth } from "@clerk/nextjs/server";
 import { revalidatePath } from "next/cache";
+import { monthRange } from "@/lib/dates";
+import {
+  budgetAmountSchema,
+  idSchema,
+  parseInput,
+} from "@/lib/validation";
 
 export async function getCurrentBudget(accountId) {
   try {
@@ -24,27 +30,12 @@ export async function getCurrentBudget(accountId) {
     });
 
     // Get current month's expenses
-    const currentDate = new Date();
-    const startOfMonth = new Date(
-      currentDate.getFullYear(),
-      currentDate.getMonth(),
-      1
-    );
-    const endOfMonth = new Date(
-      currentDate.getFullYear(),
-      currentDate.getMonth() + 1,
-      0
-    );
-
     const expenses = await db.transaction.aggregate({
       where: {
         userId: user.id,
         type: "EXPENSE",
-        date: {
-          gte: startOfMonth,
-          lte: endOfMonth,
-        },
-        accountId,
+        date: monthRange(),
+        accountId: parseInput(idSchema, accountId),
       },
       _sum: {
         amount: true,
@@ -74,17 +65,19 @@ export async function updateBudget(amount) {
 
     if (!user) throw new Error("User not found");
 
+    const value = parseInput(budgetAmountSchema, amount);
+
     // Update or create budget
     const budget = await db.budget.upsert({
       where: {
         userId: user.id,
       },
       update: {
-        amount,
+        amount: value,
       },
       create: {
         userId: user.id,
-        amount,
+        amount: value,
       },
     });
 

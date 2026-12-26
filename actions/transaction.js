@@ -3,11 +3,17 @@
 import { auth } from "@clerk/nextjs/server";
 import { db } from "@/lib/prisma";
 import { revalidatePath } from "next/cache";
-import { GoogleGenerativeAI } from "@google/generative-ai";
-import aj from "@/lib/arcjet";
+import aj, { scanLimiter } from "@/lib/arcjet";
 import { request } from "@arcjet/next";
-
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+import { balanceChangesForUpdate, signedAmount } from "@/lib/money";
+import { scheduleFor } from "@/lib/recurrence";
+import { readReceipt } from "@/lib/gemini";
+import {
+  idSchema,
+  parseInput,
+  receiptFileSchema,
+  transactionInputSchema,
+} from "@/lib/validation";
 
 const serializeAmount = (obj) => ({
   ...obj,
@@ -54,9 +60,11 @@ export async function createTransaction(data) {
       throw new Error("User not found");
     }
 
+    const input = parseInput(transactionInputSchema, data);
+
     const account = await db.account.findUnique({
       where: {
-        id: data.accountId,
+        id: input.accountId,
         userId: user.id,
       },
     });
@@ -65,26 +73,22 @@ export async function createTransaction(data) {
       throw new Error("Account not found");
     }
 
-    // Calculate new balance
-    const balanceChange = data.type === "EXPENSE" ? -data.amount : data.amount;
-    const newBalance = account.balance.toNumber() + balanceChange;
-
     // Create transaction and update account balance
     const transaction = await db.$transaction(async (tx) => {
       const newTransaction = await tx.transaction.create({
         data: {
-          ...data,
+          ...input,
+          ...scheduleFor(input),
           userId: user.id,
-          nextRecurringDate:
-            data.isRecurring && data.recurringInterval
-              ? calculateNextRecurringDate(data.date, data.recurringInterval)
-              : null,
         },
       });
 
+      // Increment in the database so concurrent writes are not lost
       await tx.account.update({
-        where: { id: data.accountId },
-        data: { balance: newBalance },
+        where: { id: account.id, userId: user.id },
+        data: {
+          balance: { increment: signedAmount(input.type, input.amount) },
+        },
       });
 
       return newTransaction;
@@ -111,7 +115,7 @@ export async function getTransaction(id) {
 
   const transaction = await db.transaction.findUnique({
     where: {
-      id,
+      id: parseInput(idSchema, id),
       userId: user.id,
     },
   });
@@ -132,96 +136,47 @@ export async function updateTransaction(id, data) {
 
     if (!user) throw new Error("User not found");
 
-    // Get original transaction to calculate balance change
-    const originalTransaction = await db.transaction.findUnique({
-      where: {
-        id,
-        userId: user.id,
+    const transactionId = parseInput(idSchema, id);
+    const input = parseInput(transactionInputSchema, data);
+
+    const { updated, previousAccountId } = await db.$transaction(
+      async (tx) => {
+        const original = await tx.transaction.findUnique({
+          where: { id: transactionId, userId: user.id },
+        });
+        if (!original) throw new Error("Transaction not found");
+
+        // The target account must belong to the caller too
+        const target = await tx.account.findUnique({
+          where: { id: input.accountId, userId: user.id },
+        });
+        if (!target) throw new Error("Account not found");
+
+        const updated = await tx.transaction.update({
+          where: { id: transactionId, userId: user.id },
+          data: { ...input, ...scheduleFor(input, original) },
+        });
+
+        // Reverse the old effect and apply the new one, on both accounts
+        // when the transaction was moved
+        const changes = balanceChangesForUpdate(original, input);
+        for (const [accountId, change] of Object.entries(changes)) {
+          await tx.account.update({
+            where: { id: accountId, userId: user.id },
+            data: { balance: { increment: change } },
+          });
+        }
+
+        return { updated, previousAccountId: original.accountId };
       },
-      include: {
-        account: true,
-      },
-    });
-
-    if (!originalTransaction) throw new Error("Transaction not found");
-
-    // Calculate balance changes
-    const oldBalanceChange =
-      originalTransaction.type === "EXPENSE"
-        ? -originalTransaction.amount.toNumber()
-        : originalTransaction.amount.toNumber();
-
-    const newBalanceChange =
-      data.type === "EXPENSE" ? -data.amount : data.amount;
-
-    const netBalanceChange = newBalanceChange - oldBalanceChange;
-
-    // Update transaction and account balance in a transaction
-    const transaction = await db.$transaction(async (tx) => {
-      const updated = await tx.transaction.update({
-        where: {
-          id,
-          userId: user.id,
-        },
-        data: {
-          ...data,
-          nextRecurringDate:
-            data.isRecurring && data.recurringInterval
-              ? calculateNextRecurringDate(data.date, data.recurringInterval)
-              : null,
-        },
-      });
-
-      // Update account balance
-      await tx.account.update({
-        where: { id: data.accountId },
-        data: {
-          balance: {
-            increment: netBalanceChange,
-          },
-        },
-      });
-
-      return updated;
-    });
+      { isolationLevel: "Serializable" }
+    );
 
     revalidatePath("/dashboard");
-    revalidatePath(`/account/${data.accountId}`);
+    revalidatePath(`/account/${previousAccountId}`);
+    revalidatePath(`/account/${updated.accountId}`);
 
-    return { success: true, data: serializeAmount(transaction) };
-  } catch (error) {
-    throw new Error(error.message);
-  }
-}
-
-// Get User Transactions
-export async function getUserTransactions(query = {}) {
-  try {
-    const { userId } = await auth();
-    if (!userId) throw new Error("Unauthorized");
-
-    const user = await db.user.findUnique({
-      where: { clerkUserId: userId },
-    });
-
-    if (!user) {
-      throw new Error("User not found");
-    }
-
-    const transactions = await db.transaction.findMany({
-      where: {
-        userId: user.id,
-        ...query,
-      },
-      include: {
-        account: true,
-      },
-      orderBy: {
-        date: "desc",
-      },
-    });
-
-    return { success: true, data: transactions };
+    return { success: true, data: serializeAmount(updated) };
   } catch (error) {
     throw new Error(error.message);
   }
@@ -229,85 +184,31 @@ export async function getUserTransactions(query = {}) {
 
 // Scan Receipt
 export async function scanReceipt(file) {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+
+  // Each scan is a paid model call, so it has its own limit
+  const decision = await scanLimiter.protect(await request(), {
+    userId,
+    requested: 1,
+  });
+  if (decision.isDenied()) {
+    throw new Error("Too many receipt scans. Please try again later.");
+  }
+
+  if (!file || typeof file.arrayBuffer !== "function") {
+    throw new Error("No receipt image received");
+  }
+  const { type } = parseInput(receiptFileSchema, {
+    size: file.size,
+    type: file.type,
+  });
+
   try {
-    const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
-
-    // Convert File to ArrayBuffer
-    const arrayBuffer = await file.arrayBuffer();
-    // Convert ArrayBuffer to Base64
-    const base64String = Buffer.from(arrayBuffer).toString("base64");
-
-    const prompt = `
-      Analyze this receipt image and extract the following information in JSON format:
-      - Total amount (just the number)
-      - Date (in ISO format)
-      - Description or items purchased (brief summary)
-      - Merchant/store name
-      - Suggested category (one of: housing,transportation,groceries,utilities,entertainment,food,shopping,healthcare,education,personal,travel,insurance,gifts,bills,other-expense )
-      
-      Only respond with valid JSON in this exact format:
-      {
-        "amount": number,
-        "date": "ISO date string",
-        "description": "string",
-        "merchantName": "string",
-        "category": "string"
-      }
-
-      If its not a recipt, return an empty object
-    `;
-
-    const result = await model.generateContent([
-      {
-        inlineData: {
-          data: base64String,
-          mimeType: file.type,
-        },
-      },
-      prompt,
-    ]);
-
-    const response = await result.response;
-    const text = response.text();
-    const cleanedText = text.replace(/```(?:json)?\n?/g, "").trim();
-
-    try {
-      const data = JSON.parse(cleanedText);
-      return {
-        amount: parseFloat(data.amount),
-        date: new Date(data.date),
-        description: data.description,
-        category: data.category,
-        merchantName: data.merchantName,
-      };
-    } catch (parseError) {
-      console.error("Error parsing JSON response:", parseError);
-      throw new Error("Invalid response format from Gemini");
-    }
+    const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
+    return await readReceipt(base64, type);
   } catch (error) {
     console.error("Error scanning receipt:", error);
     throw new Error("Failed to scan receipt");
   }
-}
-
-// Helper function to calculate next recurring date
-function calculateNextRecurringDate(startDate, interval) {
-  const date = new Date(startDate);
-
-  switch (interval) {
-    case "DAILY":
-      date.setDate(date.getDate() + 1);
-      break;
-    case "WEEKLY":
-      date.setDate(date.getDate() + 7);
-      break;
-    case "MONTHLY":
-      date.setMonth(date.getMonth() + 1);
-      break;
-    case "YEARLY":
-      date.setFullYear(date.getFullYear() + 1);
-      break;
-  }
-
-  return date;
 }

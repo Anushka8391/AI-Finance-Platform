@@ -163,7 +163,12 @@ export function NoPaginationTransactionTable({ transactions }) {
 
   useEffect(() => {
     if (deleted && !deleteLoading) {
-      toast.error("Transactions deleted successfully");
+      if (deleted.success) {
+        toast.success("Transactions deleted successfully");
+        setSelectedIds([]);
+      } else {
+        toast.error(deleted.error || "Failed to delete transactions");
+      }
     }
   }, [deleted, deleteLoading]);
 

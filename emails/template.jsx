@@ -77,7 +77,7 @@ export default function EmailTemplate({
               <div style={styles.stat}>
                 <Text style={styles.text}>Net</Text>
                 <Text style={styles.heading}>
-                  ${data?.stats.totalIncome - data?.stats.totalExpenses}
+                  ${(data?.stats.totalIncome - data?.stats.totalExpenses).toFixed(2)}
                 </Text>
               </div>
             </Section>
@@ -144,7 +144,7 @@ export default function EmailTemplate({
               <div style={styles.stat}>
                 <Text style={styles.text}>Remaining</Text>
                 <Text style={styles.heading}>
-                  ${data?.budgetAmount - data?.totalExpenses}
+                  ${(data?.budgetAmount - data?.totalExpenses).toFixed(2)}
                 </Text>
               </div>
             </Section>
